@@ -2,6 +2,7 @@
 // A message is copied once, by its sender, into the buffer the receiver has mapped. Open files travel over a socket. Written from the
 // public interface (linux/android/binder.h) and from msh's own kernel additions (kernel/ohos/apply.py: tokens of the caller).
 #include "arena.h"
+#include "pending_fds.h"
 i64 fwait(u32*w,u32 v,i64 ns){ u64 ts[2]={(u64)ns/1000000000,(u64)ns%1000000000}; return sc(N_futex,(u64)w,0,v,ns<0?0:(u64)ts); }
 void fwake(u32*w,int n){ sc(N_futex,(u64)w,1,n); }
 void lock(Lock&l){ static_assert(sizeof(u32)==4); u32 me=(u32)sc(N_gettid); for(int i=0;;i++){ u32 z=0; if(__atomic_compare_exchange_n(&l.w,&z,me,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return; if(i<100){ asm volatile("yield"); continue; }
@@ -23,7 +24,7 @@ enum{ W_TXN=1,W_DONE,W_NODE,W_DEAD,W_CLEARED,W_WAIT };
 enum{ L_REG=1,L_ENTER=2 };
 
 // ---- this process ---- forgotten in a forked child (the page is wiped), which then is a new binder process, as with the real driver
-struct Local{ u32 pid; Proc*p[3]; int fd[3]; int sock; Lock fl; struct{ u64 id; int fd; }in[1024]; }; static Local*L_;
+struct Local{ u32 pid; Proc*p[3]; int fd[3]; int sock; Lock fl; PendingFds in; }; static Local*L_;
 static Local*loc(){ if(!L_){ const u64 sz=(sizeof(Local)+4095)&~4095ul; i64 m=sc(N_mmap,0,sz,3,0x22,-1,0); sc(233,m,sz,18); u64 z=0; if(!__atomic_compare_exchange_n((u64*)&L_,&z,(u64)m,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))sc(N_munmap,m,sz); } if(!L_->pid)L_->pid=(u32)sc(N_getpid); return L_; }
 static int procs_new(int ctx,u32 pid){ for(int i=0;i<MAXPROC;i++){ Proc&p=A->proc[i]; if(p.used)continue; memset(&p,0,sizeof p); p.used=true; p.idx=i; p.pid=pid; p.ctx=ctx; p.euid=ids.e; p.todo.init(); p.waiting.n=p.waiting.p=&p.waiting; p.nexth=1; memcpy(p.label,ids.ctx,96); return i; } return -1; }
 struct Sun2{ u16 fam; char p[108]; }; static int sname(u32 pid,int ctx,Sun2&s){ s.fam=1; char*w=s.p; *w++=0; const char*a="msh-binder-"; while(*a)*w++=*a++; u64 v=(u64)pid*4+ctx; u64 inst=A->magic; for(int k=0;k<2;k++){ for(int i=0;i<16;i++)*w++="0123456789abcdef"[(k?inst:v)>>(60-4*i)&15]; } return w-(char*)&s; }
@@ -66,7 +67,13 @@ static void buf_done(Proc*p,Buf*b){ if(b->t){ b->t->b=0; b->t=0; } release_objs(
 int sock_of(Proc*p,int ctx){ Local*l=loc(); if(l->sock)return l->sock; Sun2 s; int n=sname(l->pid,0,s); i64 f=sc(198,1,2|02000000,0); if(f<0)return -1; i64 hi=sc(25,f,1030,900); if(hi>=0){ sc(N_close,f); f=hi; } int big=4<<20; sc(208,f,1,8,(u64)&big,4); if(sc(200,f,(u64)&s,n)){ sc(N_close,f); return -1; } l->sock=(int)f; return l->sock; }
 struct Msgh{ u64 name; u32 nlen,p0; u64 iov,niov,ctl,cl; u32 fl,p1; }; struct Ctl{ u64 len; int lvl,ty; int fd,pad; };
 static bool fd_send(Proc*to,u64 id,int fd){ Sun2 s; int n=sname(to->pid,0,s); u64 iov[2]={(u64)&id,8}; Ctl c={20,1,1,fd,0}; Msgh m={(u64)&s,(u32)n,0,(u64)iov,1,(u64)&c,sizeof c,0,0}; static int out; int o=out; if(!o||loc()->sock==0){ o=sock_of(0,0); } if(o<0)return false; i64 r; do r=sc(211,o,(u64)&m,0); while(r==-EINTR); if(r!=8)say("msh binder: file to %d: error %d\n",(u64)to->pid,r); return r==8; }
-static int fd_take(u64 id){ Local*l=loc(); lock(l->fl); int got=-1; for(auto&e:l->in)if(e.id==id){ got=e.fd; e.id=0; break; } while(got<0){ u64 k=0,iov[2]={(u64)&k,8}; Ctl c={}; Msgh m={0,0,0,(u64)iov,1,(u64)&c,sizeof c,0,0}; i64 r=sc(212,l->sock,(u64)&m,0x40000040); if(r==-EINTR)continue; if(r!=8||c.len<20)break; if(k==id){ got=c.fd; break; } bool put=false; for(auto&e:l->in)if(!e.id){ e.id=k; e.fd=c.fd; put=true; break; } if(!put)sc(N_close,c.fd); } unlock(l->fl); return got; }
+static int fd_take(u64 id){ Local*l=loc(); lock(l->fl); int got=l->in.take(id);
+  while(got<0){ u64 k=0,iov[2]={(u64)&k,8}; Ctl c={}; Msgh m={0,0,0,(u64)iov,1,(u64)&c,sizeof c,0,0}; i64 r=sc(212,l->sock,(u64)&m,0x40000040); if(r==-EINTR)continue; if(r!=8||c.len<20)break;
+    if(k==id){ got=c.fd; break; }
+    if(!l->in.put(k,c.fd))sc(N_close,c.fd);
+  }
+  unlock(l->fl); return got;
+}
 
 static void reply_dead(Txn*t,u32 e){ Thread*f=t->from; if(f){ f->stack=t->fparent; f->err=e; wake(f); } }
 static void txn_free(Txn*t){ adel(t); }

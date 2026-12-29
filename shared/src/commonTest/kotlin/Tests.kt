@@ -5,6 +5,20 @@ import kotlin.random.Random
 import kotlin.test.*
 
 class Tests {
+    @Test fun watchdog() {
+        val guest = "msh\u0000/root\u0000/bin/program\u0000program\u0000"
+        val helper = "msh\u0000-d\u0000/root\u0000"
+        val pids = Array(130) { (it + 1).toString() }
+        assertFalse(Meter.running(null) { error("unavailable proc") })
+        assertFalse(Meter.running(pids.take(7).toTypedArray()) { guest })
+        for (other in listOf("", helper, helper + "\u0000", "not-$guest", "msh\u0000/root")) {
+            assertFalse(Meter.running(pids) { if (it.toInt() <= 7) guest else other })
+        }
+        var reads = 0
+        assertTrue(Meter.running(arrayOf("self", "1x", "sys") + pids) { reads++; if (it == "1") helper else guest })
+        assertEquals(9, reads)
+    }
+
 
     @Test fun glow() {
         val g = Glow(); fun panel(n: Int) = n * Glow.FULL / 255

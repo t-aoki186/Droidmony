@@ -2,6 +2,21 @@ package droidmony
 
 /** Speed and load, from what the kernel tells an app about its own processes. */
 object Meter {
+    /** The watchdog only needs eight live guests. The runtime helper has just three arguments. */
+    fun running(entries: Array<String>?, cmdline: (String) -> String): Boolean {
+        var guests = 0
+        for (pid in entries ?: return false) {
+            if (pid.isEmpty() || !pid.all { it in '0'..'9' }) continue
+            val cmd = cmdline(pid)
+            if (!cmd.startsWith("msh\u0000")) continue
+            val rootEnd = cmd.indexOf('\u0000', 4)
+            if (rootEnd < 0) continue
+            val pathEnd = cmd.indexOf('\u0000', rootEnd + 1)
+            if (pathEnd >= 0 && cmd.indexOfLast { it != '\u0000' } > pathEnd && ++guests == 8) return true
+        }
+        return false
+    }
+
     data class Sample(val fps: Float = 0f, val cpu: Float = 0f, val memory: Long = 0, val free: Long = 0, val programs: Int = 0, val heat: Float = 0f, val watts: Float = 0f, val down: Long = 0, val up: Long = 0, val chip: Float = 0f) {
         /** `watts` when the phone is fed from outside: what it takes then nobody measures, the battery only tells what flows into it. */
         val fed get() = watts < 0

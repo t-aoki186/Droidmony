@@ -12,7 +12,8 @@ import java.util.*;
 /** Starts HarmonyOS' init in the runtime (libmsh.so, an ordinary program in the app's library folder) and shows its screen (libscreen.so). */
 public class Main extends Activity implements SurfaceHolder.Callback, View.OnTouchListener {
   static { System.loadLibrary("screen"); System.loadLibrary("cam"); }
-  static native int listen(long magic); static native void surface(Object surface, int w, int h, int hz, int dpi, int panelW, int panelH, int rotation); static native long frames(); static native int asleep(); static native int brightness(); static native void cameras(String look); static native void forget(); static native void lies(int degrees); static native long hold(boolean asleep); static native void shot(long held, int[] to, int w, int h); static native long pulse(); static native void unseen(boolean on); static native int vibNext(int[] out, int cap);
+  static final boolean PACE_BOOT = "XQ-DE44".equals(Build.MODEL) && "SM8550".equals(Build.SOC_MODEL);
+  static native int listen(long magic); static native void surface(Object surface, int w, int h, int hz, int dpi, int panelW, int panelH, int rotation); static native long frames(); static native int asleep(); static native int brightness(); static native void cameras(String look); static native void forget(); static native void lies(int degrees); static native long hold(boolean asleep); static native void shot(long held, int[] to, int w, int h); static native long pulse(); static native void unseen(boolean on, boolean limit); static native int vibNext(int[] out, int cap);
   static android.content.Context appCtx;
   static int torch(int cam, float level) {
     try {
@@ -215,8 +216,54 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
   void go() { bad = null; new Thread(() -> { try { boot(); } catch (Exception e) { android.util.Log.w("msh", "start", e); if (isFinishing()) return; if (init != null) init.destroyForcibly(); if (helper != null) helper.destroyForcibly(); left(true); init = helper = null; refuse(Refusal.of(this, e.getMessage() == null ? e.toString() : e.getMessage())); } }).start(); }
   void show(String t) { h.post(() -> text.setText(t)); }
   /** What a real device's boot loader shows until the system draws: the maker's logo out of the firmware's own oemlogo.mbn (a gzipped BMP behind a header, 16 bits a dot, rows sometimes longer than its header says); black if there is none. */
-  ImageView logo; void logo(boolean on) { if (!on) { h.post(() -> { logo.setVisibility(View.GONE); logo.setImageDrawable(null); }); return; } android.graphics.Bitmap b = null; try { byte[] a = java.nio.file.Files.readAllBytes(new File(root, "sys_prod/resource/media/logo/oemlogo.mbn").toPath()); int o = 0; while (o < a.length - 3 && !(a[o] == 0x1f && a[o + 1] == (byte) 0x8b && a[o + 2] == 8)) o++; byte[] p; try (InputStream i = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(a, o, a.length - o))) { ByteArrayOutputStream all = new ByteArrayOutputStream(); byte[] part = new byte[65536]; for (int n; (n = i.read(part)) >= 0; ) all.write(part, 0, n); p = all.toByteArray(); } /* readAllBytes() came with Android 13 */
-      java.nio.ByteBuffer d = java.nio.ByteBuffer.wrap(p).order(java.nio.ByteOrder.LITTLE_ENDIAN); int from = d.getInt(10), w = d.getInt(18), hh = d.getInt(22), n = Math.abs(hh), row = (p.length - from) / n / 2; if (d.getShort(28) == 16 && w > 0 && row >= w) { boolean six = false; for (int i = from + 1; i < p.length; i += 2) if (p[i] < 0) { six = true; break; } int[] c = new int[w * n]; for (int y = 0; y < n; y++) for (int x = 0; x < w; x++) { int q = d.getShort(from + ((hh < 0 ? y : n - 1 - y) * row + x) * 2) & 0xffff, r = six ? q >> 11 : q >> 10 & 31, g = six ? (q >> 5 & 63) * 255 / 63 : (q >> 5 & 31) * 255 / 31; c[y * w + x] = 0xff000000 | r * 255 / 31 << 16 | g << 8 | (q & 31) * 255 / 31; } b = android.graphics.Bitmap.createBitmap(c, w, n, android.graphics.Bitmap.Config.ARGB_8888); } } catch (IOException | RuntimeException e) { }
+  private static final class BootLogo extends ByteArrayOutputStream {
+    // The actual row stride and RGB555 vs RGB565 are only known after reading the last pixel.
+    // Keep the inflated bytes once and convert a single row at a time.
+    BootLogo() { super(65536); }
+    android.graphics.Bitmap decode(File file) throws IOException {
+      try (BufferedInputStream raw = new BufferedInputStream(new FileInputStream(file))) {
+        for (;;) {
+          raw.mark(3);
+          int first = raw.read();
+          if (first < 0) return null;
+          if (first != 0x1f) continue;
+          boolean gzip = raw.read() == 0x8b && raw.read() == 8;
+          raw.reset();
+          if (gzip) break;
+          raw.read();
+        }
+        try (InputStream in = new java.util.zip.GZIPInputStream(raw, 32768)) {
+          byte[] part = new byte[65536];
+          for (int n; (n = in.read(part)) >= 0; ) {
+            if (n > (32 << 20) - count) return null;
+            write(part, 0, n);
+          }
+        }
+      }
+      if (count < 30) return null;
+      java.nio.ByteBuffer d = java.nio.ByteBuffer.wrap(buf, 0, count).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+      int from = d.getInt(10), w = d.getInt(18), hh = d.getInt(22);
+      if (d.getShort(28) != 16 || from < 30 || from >= count || w <= 0 || w > 8192 || hh == 0 || hh < -8192 || hh > 8192) return null;
+      int height = Math.abs(hh), row = (count - from) / height / 2;
+      if (row < w) return null;
+      boolean six = false;
+      for (int i = from + 1; i < count; i += 2) if (buf[i] < 0) { six = true; break; }
+      android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(w, height, android.graphics.Bitmap.Config.ARGB_8888);
+      int[] line = new int[w];
+      for (int y = 0; y < height; y++) {
+        d.position(from + y * row * 2);
+        for (int x = 0; x < w; x++) {
+          int q = d.getShort() & 0xffff, r = six ? q >> 11 : q >> 10 & 31;
+          int g = six ? (q >> 5 & 63) * 255 / 63 : (q >> 5 & 31) * 255 / 31;
+          line[x] = 0xff000000 | r * 255 / 31 << 16 | g << 8 | (q & 31) * 255 / 31;
+        }
+        image.setPixels(line, 0, w, 0, hh < 0 ? y : height - 1 - y, w, 1);
+      }
+      return image;
+    }
+  }
+  ImageView logo; void logo(boolean on) { if (!on) { h.post(() -> { logo.setVisibility(View.GONE); logo.setImageDrawable(null); }); return; } android.graphics.Bitmap b = null;
+    try { b = new BootLogo().decode(new File(root, "sys_prod/resource/media/logo/oemlogo.mbn")); } catch (IOException | RuntimeException e) { }
     android.graphics.Bitmap z = b; h.post(() -> { logo.setImageBitmap(z); logo.setVisibility(View.VISIBLE); }); }
   java.lang.Process run(File out, String... a) throws IOException { return run(out, java.util.Collections.emptyMap(), a); }
   java.lang.Process run(File out, java.util.Map<String, String> more, String... a) throws IOException { ProcessBuilder p = new ProcessBuilder(a); p.environment().clear(); p.environment().put("PATH", "/system/bin:/bin"); p.environment().putAll(more); p.redirectErrorStream(true); out.delete(); p.redirectOutput(ProcessBuilder.Redirect.appendTo(out)); return p.start(); }
@@ -343,7 +390,10 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
     // the setup guide without the pages of Huawei's anti-theft lock and recovery keys, at the owner's wish: they ask Huawei's own trusted apps, which this system does not have (README, "Setup guide")
     f = new File(root, "sys_prod/etc/oobe"); if (pc) f.mkdirs(); if (f.isDirectory()) put(new File(f, "oobe_page.json"), "[{\"key\":\"activation_lock\",\"action\":\"delete\"},{\"key\":\"activation_lock_fail\",\"action\":\"delete\"},{\"key\":\"recover_key\",\"action\":\"delete\"},{\"key\":\"recovery_key_cloud\",\"action\":\"delete\"}]\n"); }
   /** The runtime's helper, and the number it writes when it is ready; it says in its log why it ended if it does. */
-  void helper() throws Exception { File said = new File(base, "run/d.log"), at = new File(base, "run/arena"); at.delete(); helper = run(said, rt, "-d", root.getPath()); Thread.sleep(400); long m = 0;
+  void helper() throws Exception { File said = new File(base, "run/d.log"), at = new File(base, "run/arena"); at.delete();
+    // Only the helper receives the switch. Guest programs keep their normal environment.
+    helper = run(said, PACE_BOOT && !pc ? Collections.singletonMap("MSH_PACE_BOOT", "1") : Collections.emptyMap(), rt, "-d", root.getPath());
+    Thread.sleep(400); long m = 0;
     while (true) { boolean up = helper.isAlive(); byte[] b = new byte[8]; if (at.length() >= 8) try (RandomAccessFile a = new RandomAccessFile(at, "r")) { a.readFully(b); } m = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(); if (up && m != 0) break; if (!up) throw new IOException((Store.read(said).trim() + "\nlibmsh.so: exit " + helper.exitValue()).trim()); Thread.sleep(50); }
     listen(m); }
   /** For tests: a command in run/cmd (only this app and "run-as" can write there) is run inside HarmonyOS, its output goes to run/cmd.out. */

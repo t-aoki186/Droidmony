@@ -82,7 +82,11 @@ static i64 setid_(long nr,u64*x){ auto one=[](u32&d,u64 v){ if((u32)v!=~0u)d=(u3
 static bool runs(const char*w){ extern const char*prog; int n=strlen(prog),l=strlen(w); return n>=l&&eq(prog+n-l,w); }
 static i64 rank(u64 which,u64 who,i32 v){ if(v<-15&&!runs("/hdf_devhost"))v=ids.e>=10000?-10:-5; return sc(140,which,who,(u64)(i64)v); } // a driver's threads ask for themselves, and briefly
 static i64 real_time(u64 tid,u32 how,i64 r){ how&=0xff; if(r==-EPERM&&(how==1||how==2)&&runs("/hdf_devhost"))sc(140,0,tid,(u64)(i64)-15); return r==-EPERM||r==-13?0:r; }
-static i64 setid(long nr,u64*x){ const bool was=ids.e>=10000; i64 r=setid_(nr,x); if(!was&&ids.e>=10000&&sc(141,0,0)>20)sc(140,0,0,0); task_note(); return r; } // an app begins like any other
+static i64 setid(long nr,u64*x){ const bool was=ids.e>=10000; i64 r=setid_(nr,x); if(!was&&ids.e>=10000){
+    if(sc(141,0,0)>20)sc(140,0,0,0);
+    // appspawn forks without exec. Spread out the first switch to an app UID.
+    if(eq(prog,"/system/bin/appspawn"))pace_start(true);
+  } task_note(); return r; } // an app begins like any other
 struct Ucred{ u32 pid,uid,gid; }; static void fix_cred(Ucred*c){ if(Task*t=task_find(c->pid)){ c->uid=t->uid; c->gid=t->gid; } c->pid=(u32)seen_pid(c->pid); }
 // HarmonyOS' labels on files (SELinux): Android's own label must stay, so theirs are kept beside it under another name; nothing enforces them. nr: set 5 6 7, get 8 9 10
 static i64 label(long nr,u64 f,u64*x){ const char*n=(const char*)x[1]; bool se=eq(n,"security.selinux"),done=eq(n,"security.sehash"); static const char un[]="user.msh.selinux",no[]="u:object_r:unlabeled:s0"; if(done)return sc(nr,f,(u64)"user.msh.sehash",x[2],x[3],x[4]); /* on a folder: labelled by these rules already. Without it init labels all of /data anew at each start, 20 s of matching patterns */ if(nr<8){ if(se&&x[3]<200)sc(nr,f,(u64)un,x[2],x[3],0); return 0; }

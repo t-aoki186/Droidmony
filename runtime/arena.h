@@ -1,6 +1,7 @@
 // What all processes of one HarmonyOS share: one file mapped at the same address everywhere, so pointers in it are valid in every process.
 #pragma once
 #include "rt.h"
+#include "boot_pace.h"
 #define ARENA 0x2100000000ul
 struct Lock{ u32 w; };                                   // holds the tid of the owner; bit 31: somebody waits
 void lock(Lock&l); void unlock(Lock&l);
@@ -28,7 +29,7 @@ template<class T> struct Slab{ T*free; u32 top; };
 enum{ MAXPROC=1024 }; constexpr u64 BUFSZ=4ul<<20;
 // qos: the importance a thread has asked for, plus 1, by its number; was: its nice value before
 #include "mnt.h"
-struct Arena{ u64 magic; Lock l; u32 ready; Node*mgr[3]; u32 mgruid[3];
+struct Arena{ u64 magic; Lock l; u32 ready; BootPace boot; Node*mgr[3]; u32 mgruid[3];
   Slab<Thread> sth; Slab<Node> snode; Slab<Ref> sref; Slab<Txn> stxn; Slab<Buf> sbuf; Slab<Death> sdeath; Slab<Perm> sperm;
   Node*nh[8192]; Ref*rh[16384]; Ref*rn[16384]; Perm*perm[1024]; Exec exec[4096]; u32 boot_pid,init_pid; Task task[8192]; u8 qos[65536]; i8 was[65536]; Net net; u32 gm_l; GMounts gm; Proc proc[MAXPROC]; };
 #define A ((Arena*)ARENA)
@@ -40,4 +41,5 @@ SL(Thread,sth,OFF_TH) SL(Node,snode,OFF_NODE) SL(Ref,sref,OFF_REF) SL(Txn,stxn,O
 template<class T> T*anew(){ auto&s=slab_of((T*)0); T*t=s.free; if(t)s.free=*(T**)t; else t=(T*)(ARENA+slab_off<T>())+s.top++; memset((void*)t,0,sizeof(T)); return t; }   // under the lock
 template<class T> void adel(T*t){ auto&s=slab_of((T*)0); *(T**)t=s.free; s.free=t; }
 void arena_attach(); void task_note(); Task*task_find(u32 pid); void ctx_pending(); bool arena_have(); u32 mypid(); extern int arena_fd_();
+void pace_start(bool app);
 bool binder_ioctl(u64 fd,u32 cmd,u64 arg,i64&r); i64 binder_mmap(u64*x,bool&mine); i64 binder_open(int ctx,int fl); void binder_died(u32 pid); void binder_show(); bool arena_look();

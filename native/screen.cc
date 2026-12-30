@@ -1,6 +1,7 @@
 // The Android side of the display: gives HarmonyOS memory that Android's compositor can show, and hands the finished pictures to it (SurfaceControl), so nothing
 // is copied between render_service and the screen. Built without the NDK: the few functions of the public libraries are declared here.
 #include "disp.h"
+#include "boot_rate.h"
 #include "rotation.h"
 #include "vib.h"
 #define J extern "C" __attribute__((visibility("default")))
@@ -36,6 +37,10 @@ static void(*bright)(Tx*,SC*,float,float); static void(*space)(Tx*,SC*,int); sta
 static void light(Tx*t,SC*s,u32 i,float o){ if(o<1)o=1; if(o==over[i])return; static bool looked; if(!looked){ looked=true; if(void*l=dlopen("libandroid.so",2)){ bright=(decltype(bright))dlsym(l,"ASurfaceTransaction_setExtendedRangeBrightness"); space=(decltype(space))dlsym(l,"ASurfaceTransaction_setBufferDataSpace"); } LOG("brighter than white: %s",bright&&space?"possible":"not with this Android"); }
   if(!bright||!space)return; if((o>1)!=(over[i]>1)){ static int said; if(said++<20)LOG("layer %u: HDR %s",i,o>1?"on":"off"); } over[i]=o; space(t,s,o>1?0x18810000:0); bright(t,s,o,o); } // 0x18810000: sRGB that may go beyond its white
 struct Held{ u32 n; int w,h; DLayer l[D_MAXL]; }; static DLayer now_l[D_MAXL]; static u32 now_n; static Held*slept; static int pace;
+static bool boot_limited;
+static int active_rate(){
+  return boot_rate(__atomic_load_n(&pace,__ATOMIC_RELAXED),__atomic_load_n(&boot_limited,__ATOMIC_RELAXED));
+}
 static Held*hold(){ sl.lock(); Held*q=nullptr; if(now_n){ q=new Held; q->w=W; q->h=H; for(u32 i=0;i<now_n;i++){ DLayer&d=now_l[i]; if(!(d.flags&1)&&!buf_get(d.ino,1))continue; q->l[q->n++]=d; } } sl.unlock(); return q; }
 static void let_go(Held*q){ if(!q)return; for(u32 i=0;i<q->n;i++)if(!(q->l[i].flags&1))buf_drop(q->l[i].ino,1,false); delete q; }
 static void paint(Held*q,u32*out,int w,int h){ for(u32 i=0;i<q->n;i++){ DLayer&d=q->l[i]; if(d.dst[2]<=0||d.dst[3]<=0)continue; Buf*b=d.flags&1?nullptr:buf_get(d.ino,0); AHBDesc a; void*mem=nullptr; if(!(d.flags&1)){ if(!b)continue; AHardwareBuffer_describe(b->b,&a); if((a.format!=1&&a.format!=2&&a.format!=0x2b)||AHardwareBuffer_lock(b->b,2,-1,nullptr,&mem)){ static int said; if(said++<5)LOG("picture: a layer of format %u is left out",a.format); continue; } }
@@ -69,7 +74,8 @@ static bool layer(Tx*t,u32 i,const DLayer&d,int*fence){
 }
 // The picture goes to Android only when the GPU has finished it: with the fence alone the panel showed pictures that were still being drawn (flicker that no recording shows).
 static void show(DMsg&m,int*fds,int nf){ for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
-  if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
+  const int rate=active_rate();
+  if(rate&&rate*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)rate; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
   sl.lock(); if(!visible||!root){ sl.unlock(); for(int i=0;i<nf;i++)close(fds[i]); tell(D_DONE,m.seq); return; }
   Tx*t=ASurfaceTransaction_create(); Flight*f=new Flight; f->seq=m.seq; bool used[D_MAXL+1]={}; if(m.n>D_MAXL)m.n=D_MAXL; if(!frames++)LOG("first picture: %u layers",m.n); { timespec x; clock_gettime(1,&x); __atomic_store_n(&pulse,((u64)x.s*1000000+(u64)x.n/1000)<<20|(frames&0xfffff),__ATOMIC_RELAXED); } now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
   for(u32 i=0;i<m.n;i++){ DLayer&d=m.l[i]; u64 old=onsc[i];
@@ -93,7 +99,7 @@ static void refit(){ Tx*t=ASurfaceTransaction_create(); ASurfaceTransaction_setC
   }
   ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); }
 static bool unseen; // while HarmonyOS starts it is told to draw, slowly, though no surface is there: without the beat its start stands still at the first picture
-static void beat(u64 t,void*c){ AChoreographer_postFrameCallback64(c,beat,c); u64 d=t-beat_at; if(d>4000000&&d<45000000)__atomic_store_n(&beat_len,d,__ATOMIC_RELAXED); __atomic_store_n(&beat_at,t,__ATOMIC_RELAXED); static u32 turn; u32 per=(u32)((1000000000+beat_len/2)/beat_len),slow=visible?(u32)pace:30,every=slow&&per>slow?per/slow:1; if((visible||unseen)&&++turn%every==0)tell(D_VSYNC,t); }
+static void beat(u64 t,void*c){ AChoreographer_postFrameCallback64(c,beat,c); u64 d=t-beat_at; if(d>4000000&&d<45000000)__atomic_store_n(&beat_len,d,__ATOMIC_RELAXED); __atomic_store_n(&beat_at,t,__ATOMIC_RELAXED); static u32 turn; u32 per=(u32)((1000000000+beat_len/2)/beat_len),slow=visible?(u32)active_rate():30,every=slow&&per>slow?per/slow:1; if((visible||__atomic_load_n(&unseen,__ATOMIC_RELAXED))&&++turn%every==0)tell(D_VSYNC,t); }
 // Hardly any work, but the picture waits for it: like Android's own display threads (nice -8)
 static void quick(){ syscall(140,0,0,-8); }
 static void*beats(void*){ quick(); ALooper_prepare(0); void*c=AChoreographer_getInstance(); AChoreographer_postFrameCallback64(c,beat,c); for(;;)ALooper_pollOnce(-1,nullptr,nullptr,nullptr); return nullptr; }
@@ -142,7 +148,10 @@ J void Java_moe_n4tsu_ash_Main_forget(void*,void*){ VibMsg stop; memset(&stop,0,
 J int Java_moe_n4tsu_ash_Main_vibNext(void**env,void*,void*out,int cap){ u32 cur=__atomic_load_n(&vib_seq,__ATOMIC_ACQUIRE); while(cur==vib_seen){ syscall(98,&vib_seq,128,cur,nullptr,nullptr,0); cur=__atomic_load_n(&vib_seq,__ATOMIC_ACQUIRE); } VibMsg q; vl.lock(); q=vib_last; vib_seen=__atomic_load_n(&vib_seq,__ATOMIC_ACQUIRE); vl.unlock(); u32 cnt=q.count>VIB_MAX_STEPS?VIB_MAX_STEPS:q.count; int len=5+(int)cnt*2; if(cap<len||!out)return 0; int b[5+VIB_MAX_STEPS*2]; b[0]=(int)q.op; b[1]=(int)q.duration; b[2]=q.amplitude; b[3]=q.effect; b[4]=(int)cnt; for(u32 i=0;i<cnt;i++){ b[5+i]=(int)q.durations[i]; b[5+cnt+i]=(int)q.amplitudes[i]; } ((void(*)(void*,void*,int,int,const int*))((void**)*env)[211])(env,out,0,len,b); return len; }
 J long Java_moe_n4tsu_ash_Main_hold(void*,void*,unsigned char asleep){ return (long)(asleep?__atomic_exchange_n(&slept,(Held*)nullptr,__ATOMIC_ACQ_REL):hold()); }
 J void Java_moe_n4tsu_ash_Main_shot(void**env,void*,long held,void*to,int w,int h){ Held*q=(Held*)held; size_t n=(size_t)w*(size_t)h*4; u32*o=(u32*)operator new(n); for(size_t i=0;i<n/4;i++)o[i]=0xff000000; paint(q,o,w,h); let_go(q); ((void(*)(void*,void*,int,int,const int*))((void**)*env)[211])(env,to,0,w*h,(const int*)o); operator delete(o); } // 211: SetIntArrayRegion
-J void Java_moe_n4tsu_ash_Main_unseen(void*,void*,bool on){ unseen=on; }
+J void Java_moe_n4tsu_ash_Main_unseen(void*,void*,bool on,bool limit){
+  __atomic_store_n(&unseen,on,__ATOMIC_RELAXED);
+  __atomic_store_n(&boot_limited,on&&limit,__ATOMIC_RELAXED);
+}
 J long Java_moe_n4tsu_ash_Main_frames(void*,void*){ return (long)frames; }
 J long Java_moe_n4tsu_ash_Main_pulse(void*,void*){ return (long)__atomic_load_n(&pulse,__ATOMIC_RELAXED); }
 J void Java_moe_n4tsu_ash_Main_surface(void*env,void*,void*surface,int w,int h,int hz,int dpi,int panelW,int panelH,int rotation){
@@ -151,7 +160,7 @@ J void Java_moe_n4tsu_ash_Main_surface(void*env,void*,void*surface,int w,int h,i
   if(n&&n==cur_win&&root){
     ANativeWindow_release(n);
     if(!W){ W=panelW; H=panelH; HZ=hz; DPI=dpi; }
-    viewport.fit(W,H,w,h,rotation); pace=hz; visible=true; refit();
+    viewport.fit(W,H,w,h,rotation); __atomic_store_n(&pace,hz,__ATOMIC_RELAXED); visible=true; refit();
     LOG("surface refit %dx%d %d Hz, panel %dx%d rotation %d",w,h,hz,W,H,rotation);
     sl.unlock(); return;
   }
@@ -161,7 +170,7 @@ J void Java_moe_n4tsu_ash_Main_surface(void*env,void*,void*surface,int w,int h,i
     root=ASurfaceControl_createFromWindow(n,"msh"); if(root)for(auto&s:sc)s=ASurfaceControl_create(root,"msh layer");
     if(root)cur_win=n; else ANativeWindow_release(n);
     if(!W){ W=panelW; H=panelH; HZ=hz; DPI=dpi; }
-    viewport.fit(W,H,w,h,rotation); pace=hz; visible=root!=nullptr; if(root)again();
+    viewport.fit(W,H,w,h,rotation); __atomic_store_n(&pace,hz,__ATOMIC_RELAXED); visible=root!=nullptr; if(root)again();
     LOG("surface %dx%d %d Hz, panel %dx%d rotation %d",w,h,hz,W,H,rotation);
   }
   sl.unlock();

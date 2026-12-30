@@ -1,6 +1,6 @@
 // Start of a process: maps the program and its (patched) C library, builds the stack a HarmonyOS program expects, enters it.
 #include "arena.h"
-void daemon_main();
+void daemon_main(bool paced);
 #include <stdarg.h>
 struct __attribute__((packed,may_alias)) U8{ u64 v; };
 extern "C" { void*memcpy(void*d,const void*s,u64 n){ u8*a=(u8*)d; const u8*b=(const u8*)s; for(;n>=8;n-=8,a+=8,b+=8)((U8*)a)->v=((const U8*)b)->v; while(n--){ *a++=*b++; asm volatile(""); } return d; }
@@ -27,7 +27,9 @@ static int load(const char*p,Img&r,bool libc){ i64 fd=openg(p); if(fd<0)return f
   if(isl){ i64 k=sc(N_mmap,m+hi-lo,isl,5,0x12,ifd,0); if(k<0&&k>-4096)return k; if(*(u64*)(m+hi-lo)!=(u64)rt_entry)die("msh: %s was patched for another runtime",p); } if(ifd>=0)sc(N_close,ifd);
   r.entry=r.base+e.entry; r.phnum=e.phnum; sc(N_close,fd); return 0; }
 // msh ROOT PROGRAM ARGV0 ARGS...   (before ROOT: "T123:" gives the program HarmonyOS' access token 123; a leading '+' of ROOT: started by a HarmonyOS program, the filter is already there; '!': log the calls)
-extern "C" void rt_main(u64*sp){ int argc=(int)sp[0]; char**av=(char**)(sp+1); if(argc==3&&eq(av[1],"-d")){ rootlen=strlen(av[2]); if(rootlen>250)die("path"); memcpy(root,av[2],rootlen+1); daemon_main(); } if(argc==3&&eq(av[1],"-b")){ rootlen=strlen(av[2]); if(rootlen>250)die("path"); memcpy(root,av[2],rootlen+1); if(!arena_look())die("no HarmonyOS here"); rootlen=0; binder_show(); sc(N_exit_group,0); } if(argc<4)die("usage: msh ROOT PROGRAM ARGV0 [ARGS...]"); char*r=av[1]; u64 token=0; if(*r=='T'){ for(r++;*r>='0'&&*r<='9';r++)token=token*10+*r-'0'; if(*r++!=':')die("msh: bad token"); } bool inherited=*r=='+'; if(inherited)r++; if(*r=='!'){ trace=1; r++; } bool first=*r=='1'; if(first)r++;
+extern "C" void rt_main(u64*sp){ int argc=(int)sp[0]; char**av=(char**)(sp+1); if(argc==3&&eq(av[1],"-d")){ rootlen=strlen(av[2]); if(rootlen>250)die("path"); memcpy(root,av[2],rootlen+1); bool paced=false;
+    for(char**e=av+argc+1;*e;e++)if(eq(*e,"MSH_PACE_BOOT=1"))paced=true;
+    daemon_main(paced); } if(argc==3&&eq(av[1],"-b")){ rootlen=strlen(av[2]); if(rootlen>250)die("path"); memcpy(root,av[2],rootlen+1); if(!arena_look())die("no HarmonyOS here"); rootlen=0; binder_show(); sc(N_exit_group,0); } if(argc<4)die("usage: msh ROOT PROGRAM ARGV0 [ARGS...]"); char*r=av[1]; u64 token=0; if(*r=='T'){ for(r++;*r>='0'&&*r<='9';r++)token=token*10+*r-'0'; if(*r++!=':')die("msh: bad token"); } bool inherited=*r=='+'; if(inherited)r++; if(*r=='!'){ trace=1; r++; } bool first=*r=='1'; if(first)r++;
   rootlen=strlen(r); if(rootlen>=255||r[0]!='/')die("msh: bad root"); memcpy(root,r,rootlen+1);
   char**ev=av+argc+1; int ne=0; while(ev[ne])ne++; u64*aux=(u64*)(ev+ne+1); int na=0; while(aux[na*2])na++; na++;
   // Some Androids (Xiaomi's) hold an app that is just starting to the larger cores; what it starts meanwhile stays there, so all of HarmonyOS would share five cores of eight. All of them again: Android's kernel decides
@@ -37,5 +39,6 @@ extern "C" void rt_main(u64*sp){ int argc=(int)sp[0]; char**av=(char**)(sp+1); i
   for(int i=0;i<na;i++){ u64 k=aux[i*2],x=aux[i*2+1]; if(k==3)x=m.phdr; else if(k==5)x=m.phnum; else if(k==7)x=in.entry?in.base:0; else if(k==9)x=m.entry; else if(k==31)x=(u64)av[2]; else if(k>=11&&k<=14)x=0; else if(k==23)x=0; *w++=k; *w++=x; }
   arena_attach(); if(token&&arena_have())ids.token=token; if(first){ if(!arena_have())die("msh: start `msh -d ROOT` first"); A->init_pid=mypid(); } if(!inherited)sc(49,(u64)root);
   { const char*n=av[2]; for(const char*q=n;*q;q++)if(*q=='/')n=q+1; sc(N_prctl,15,(u64)n); }
+  if(inherited&&eq(prog,"/system/bin/sa_main"))pace_start(false);
   install_sigsys(); if(!inherited&&(e=install_filter()))die("msh: seccomp: error %d",(u64)(i64)-e);
   rt_jump((u64)v,in.entry?in.entry:m.entry); }

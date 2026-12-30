@@ -18,11 +18,32 @@ class Monitor(private val c: Context, private val id: String, private val frames
     @Volatile var overlay = false
     /** Set by the runtime's side: files are being prepared, HarmonyOS runs, it is switching off. */
     @Volatile var phase = Stage.PREPARE
-        set(v) { if (v == Stage.PREPARE || v == Stage.RECOVERY) { since = SystemClock.elapsedRealtime(); took.clear(); done = false; asked = 0; fresh() }; field = v }
+        set(v) { if (v == Stage.PREPARE || v == Stage.RECOVERY) { since = SystemClock.elapsedRealtime(); took.clear(); fresh() }; field = v }
     private var since = SystemClock.elapsedRealtime(); private val took = java.util.concurrent.ConcurrentHashMap<Stage, Long>()
-    @Volatile private var done = false; private var asked = 0L; @Volatile private var over = false
+    @Volatile private var done = false; private var asked = 0L; private var asking = false; @Volatile private var over = false
 
     private val known = HashMap<String, String>()
+    // Only round() uses this buffer. Most cmdlines fit, and only argv[2]'s basename is needed.
+    private val cmdline = ByteArray(1024)
+    private fun program(file: File): String {
+        val n = try { file.inputStream().use { it.read(cmdline) } } catch (_: IOException) { return NONE }
+        if (n <= 0) return NONE
+        if (n >= 4) {
+            if (cmdline[0] != 'm'.code.toByte() || cmdline[1] != 's'.code.toByte() || cmdline[2] != 'h'.code.toByte() || cmdline[3].toInt() != 0) return NONE
+            var i = 4
+            while (i < n && cmdline[i].toInt() != 0) i++
+            i++
+            var name = i
+            while (i < n) {
+                if (cmdline[i].toInt() == 0) return String(cmdline, name, i - name, Charsets.UTF_8)
+                if (cmdline[i] == '/'.code.toByte()) name = i + 1
+                i++
+            }
+        }
+        // A long path, short read or missing final NUL: preserve the original parsing.
+        val s = Store.read(file)
+        return if (s.startsWith("msh\u0000")) s.split('\u0000', limit = 4).getOrNull(2)?.substringAfterLast('/') ?: "" else NONE
+    }
     private var ticks = emptyMap<Int, Long>(); private var ticksAt = 0L; private var memory = 0L; private var memoryAt = 0L; private var last = Meter.Sample(); private var drawn = 0L; private var drawnAt = 0L; private var rx = 0L; private var tx = 0L; private var netAt = 0L; private var said = ""; private var slept = false
 
     private val power = Meter.Power(); private var chip = 0f; private var chipAt = 0L
@@ -31,7 +52,23 @@ class Monitor(private val c: Context, private val id: String, private val frames
 
     // ---- the start, out of the logs it writes ----
     private val kmsg = File(run, "kmsg"); private val mesa = File(root, "data/log/mesa.log"); private var start = Startup(); private var read = 0L; private var mesaFrom = 0L; private var looked = 0L; private val began = System.currentTimeMillis()
-    @Synchronized private fun fresh() { start = Startup(); read = 0; mesaFrom = mesa.length() } // the driver's log goes on over the starts, the kernel's begins anew
+    @Synchronized private fun fresh() { start = Startup(); read = 0; mesaFrom = mesa.length(); done = false; asked = 0 } // the driver's log goes on over the starts, the kernel's begins anew
+    // A shell can take longer than the polling interval. Never overlap probes or accept an old boot's answer.
+    @Synchronized private fun checkBoot(now: Long) {
+        if (asking || done || over || phase != Stage.INIT || now - asked <= 2500) return
+        val boot = start
+        asking = true; asked = now
+        Thread {
+            var complete = false
+            try { complete = Store.shell(c, id, "param get bootevent.boot.completed", 5).text.trim() == "true" }
+            finally {
+                synchronized(this@Monitor) {
+                    asking = false
+                    if (complete && start === boot && !over && phase == Stage.INIT) done = true
+                }
+            }
+        }.start()
+    }
     private fun more(f: File, from: Long): String = try { RandomAccessFile(f, "r").use { r -> val n = r.length(); if (n <= from) "" else { r.seek(from); ByteArray(minOf(n - from, 1L shl 20).toInt()).also { r.readFully(it) }.toString(Charsets.ISO_8859_1) } } } catch (e: IOException) { "" }
     /** Why this start cannot succeed, as soon as the system says so; null as long as it can. */
     @Synchronized fun fault(): Fault? { val now = SystemClock.elapsedRealtime(); if (phase != Stage.INIT || start.up || start.fault != null || now - looked < 400) return start.fault; looked = now
@@ -54,12 +91,14 @@ class Monitor(private val c: Context, private val id: String, private val frames
         val now = SystemClock.elapsedRealtime(); val seen = overlay || now0() - File(run, "watch").lastModified() < 5000
         val pids = ArrayList<Int>(); var stage = phase; val starting = stage == Stage.INIT && !done; val names = ArrayList<String>()
         if (seen || starting) { val there = (File("/proc").list() ?: emptyArray()).filter { it[0].isDigit() }; if (starting) known.clear() else known.keys.retainAll(there.toHashSet()) // while it starts, programs still change into others; afterwards each is looked at once
-            for (p in there) { val w = known.getOrPut(p) { Store.read(File("/proc/$p/cmdline")).let { if (it.startsWith("msh\u0000")) it.split('\u0000').getOrNull(2)?.substringAfterLast('/') ?: "" else NONE } }; if (w == NONE) continue; pids += p.toInt(); if (starting && w.isNotEmpty()) names += w } }
+            for (p in there) { val w = known.getOrPut(p) { program(File("/proc/$p/cmdline")) }; if (w == NONE) continue; if (seen) pids += p.toInt(); if (starting && w.isNotEmpty()) names += w } }
         if (stage == Stage.INIT) { // phase INIT stands for "HarmonyOS has been started": how far it is, its programs tell
             stage = if (recovery()) Stage.RECOVERY else Stage.of(names, frames() > 0, done)
-            if (!done && frames() > 0 && now - asked > 2500) { asked = now; Thread { if (Store.shell(c, id, "param get bootevent.boot.completed", 5).text.trim() == "true") done = true }.start() }
+            if (!done && frames() > 0) checkBoot(now)
         }
-        Main.unseen(stage.busy); took.putIfAbsent(stage, now - since); if (stage.busy) fault(); val load = if (stage.busy) load() else null; if (!over) Running.tell(c, stage, load)
+        // A delayed boot-complete probe must not leave the launcher at animation speed.
+        Main.unseen(stage.busy, Main.PACE_BOOT && Main.now?.pc == false && now - since in 0L until 45_000L)
+        took.putIfAbsent(stage, now - since); if (stage.busy) fault(); val load = if (stage.busy) load() else null; if (!over) Running.tell(c, stage, load)
         if (seen) measure(now, pids)
         val sleeps = Main.asleep() != 0; if (sleeps && !slept) Main.now?.keep(true); slept = sleeps
         val s = droidmony.State(stage, since, took.toMap(), last, sleeps, load); val t = s.toString()

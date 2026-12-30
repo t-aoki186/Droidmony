@@ -4,6 +4,31 @@ Ids ids; static bool have; bool ns_save(u32); void ns_load(u32);
 static int apath(char*b){ const char*x="/../run/arena"; memcpy(b,root,rootlen); memcpy(b+rootlen,x,14); return 0; }
 int arena_fd_(){ char b[300]; apath(b); return (int)sc(N_openat,-100,(u64)b,2|02000000); }
 bool arena_have(){ return have; }
+static u64 monotonic_ns(){
+  u64 t[2];
+  return sc(N_clock,1,(u64)t)==0 ? t[0]*1000000000ul+t[1] : 0;
+}
+void pace_start(bool app){
+  if(!have||!A->boot.until||__atomic_load_n(&A->boot.finished,__ATOMIC_RELAXED))return;
+  u64 delay=boot_delay(A->boot,monotonic_ns(),app,mypid());
+  if(delay)fwait(&A->boot.finished,0,delay);
+}
+// run/state is atomically replaced by the host monitor. The deadline also
+// disables pacing if the monitor or its file notifications are unavailable.
+static void check_boot(){
+  BootPace& b=A->boot;
+  if(!b.until||__atomic_load_n(&b.finished,__ATOMIC_RELAXED))return;
+  bool done=monotonic_ns()>=b.until;
+  if(!done){
+    char path[300],s[32]; apath(path); memcpy(path+rootlen+8,"state",6);
+    i64 f=sc(N_openat,-100,(u64)path,02000000);
+    if(f<0)return;
+    i64 n=sc(N_read,f,(u64)s,sizeof(s)-1); sc(N_close,f);
+    if(n<=0)return;
+    s[n]=0; done=pre(s,"stage=READY\n")||pre(s,"stage=STOPPING\n")||pre(s,"stage=RECOVERY\n");
+  }
+  if(done){ __atomic_store_n(&b.finished,1,__ATOMIC_RELEASE); fwake(&b.finished,0x7fffffff); }
+}
 static bool map(int fd){ i64 r=sc(N_mmap,ARENA,ARENA_SIZE,3,0x100001,fd,0); return r==(i64)ARENA; }
 void arena_attach(){ int fd=arena_fd_(); if(fd<0)return; have=map(fd)&&A->magic; sc(N_close,fd); if(!have)return; u32 pid=(u32)sc(N_getpid); Exec&e=A->exec[pid&4095]; if(e.pid==pid){ ids=e.ids; if(e.ns)ns_load(pid); e.pid=0; } else memcpy(ids.ctx,"u:r:init:s0",12); task_note(); }
 bool arena_look(){ int fd=arena_fd_(); return fd>=0&&map(fd)&&A->magic; }   // from outside, without becoming a part of it
@@ -14,7 +39,8 @@ Task*task_find(u32 pid){ if(!have)return 0; for(int i=0;i<8&&pid;i++){ Task&t=A-
 void arena_exec(){ if(!have)return; u32 pid=(u32)sc(N_getpid); Exec&e=A->exec[pid&4095]; e.ids=ids; e.ns=ns_save(pid); e.pid=pid; }
 struct Sun3{ u16 fam; char p[40]; }; static int wname(Sun3&s){ s.fam=1; char*w=s.p; *w++=0; const char*a="msh-watch-"; while(*a)*w++=*a++; for(int i=0;i<16;i++)*w++="0123456789abcdef"[A->magic>>(60-4*i)&15]; return w-(char*)&s; }
 void watch_me(u32 pid){ Sun3 s; int n=wname(s); i64 f=sc(198,1,2|02000000,0); if(f<0)return; i64 r=sc(206,f,(u64)&pid,4,0,(u64)&s,n); if(r!=4)say("msh: nobody watches process %d (error %d); is `msh -d` running?\n",(u64)pid,r); sc(N_close,f); }
-void daemon_main(){ char b[300]; apath(b); b[rootlen+7]=0; sc(N_mkdirat,-100,(u64)b,0700); apath(b); sc(N_unlinkat,-100,(u64)b,0); i64 fd=sc(N_openat,-100,(u64)b,0102|02000000,0600); if(fd<0||sc(N_ftruncate,fd,ARENA_SIZE)||!map((int)fd))die("msh: cannot make %s",b);
+void daemon_main(bool paced){ char b[300]; apath(b); b[rootlen+7]=0; sc(N_mkdirat,-100,(u64)b,0700); apath(b); sc(N_unlinkat,-100,(u64)b,0); i64 fd=sc(N_openat,-100,(u64)b,0102|02000000,0600); if(fd<0||sc(N_ftruncate,fd,ARENA_SIZE)||!map((int)fd))die("msh: cannot make %s",b);
+  if(paced){ u64 now=monotonic_ns(); if(now)A->boot.until=now+45000000000ul; }
   u64 m; sc(278,(u64)&m,8,0); A->boot_pid=(u32)sc(N_getpid); __atomic_store_n(&A->magic,m|1,__ATOMIC_RELEASE); have=true; Sun3 s; int n=wname(s); i64 f=sc(198,1,2|02000000,0),ep=sc(20,02000000); if(sc(200,f,(u64)&s,n))die("msh: watch socket"); struct Ev{ u32 e,p; u64 d; }; Ev e={1,0,0}; sc(21,ep,1,f,(u64)&e);
   void net_changed(); void uev_tell(); char d[300]; apath(d); d[rootlen+7]=0; i64 in=sc(26,02004000); e.d=1; if(in>=0){ sc(27,in,(u64)d,0x80); sc(21,ep,1,in,(u64)&e); } net_changed(); say("msh: ready\n"); // the app has written something about the network
-  for(;;){ Ev v[16]; i64 k=sc(22,ep,(u64)v,16,-1,0,8); for(i64 i=0;i<k;i++)if(v[i].d==1){ alignas(8) char z[2048]; while(sc(N_read,in,(u64)z,sizeof z)>0){} net_changed(); uev_tell(); } else if(!v[i].d){ u32 pid; if(sc(207,f,(u64)&pid,4,0,0,0)!=4)continue; i64 pf=sc(434,pid,0); if(pf<0){ binder_died(pid); continue; } Ev w={1,0,(u64)pid<<32|(u64)pf}; sc(21,ep,1,pf,(u64)&w); } else { u32 pid=v[i].d>>32; int pf=(int)v[i].d; sc(21,ep,2,pf,0); sc(N_close,pf); binder_died(pid); } } }
+  for(;;){ Ev v[16]; i64 k=sc(22,ep,(u64)v,16,-1,0,8); for(i64 i=0;i<k;i++)if(v[i].d==1){ alignas(8) char z[2048]; while(sc(N_read,in,(u64)z,sizeof z)>0){} check_boot(); net_changed(); uev_tell(); } else if(!v[i].d){ u32 pid; if(sc(207,f,(u64)&pid,4,0,0,0)!=4)continue; i64 pf=sc(434,pid,0); if(pf<0){ binder_died(pid); continue; } Ev w={1,0,(u64)pid<<32|(u64)pf}; sc(21,ep,1,pf,(u64)&w); } else { u32 pid=v[i].d>>32; int pf=(int)v[i].d; sc(21,ep,2,pf,0); sc(N_close,pf); binder_died(pid); } } }
